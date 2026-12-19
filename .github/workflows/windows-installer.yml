@@ -9,7 +9,7 @@ on:
         default: '0.3.0'
   push:
     branches: [master]
-    paths: [.github/workflows/windows-installer.yml]
+    paths: [.github/workflows/windows-installer.yml, mixx-dj-mcp-backend.spec]
 
 permissions:
   contents: write
@@ -57,12 +57,22 @@ jobs:
               } catch {}
               Start-Sleep -Seconds 2
             }
-            if (-not $ready) { Get-Content dist/backend.log; throw 'Frozen backend health check failed' }
+            if (-not $ready) {
+              $log = (Get-Content dist/backend.log -Tail 8) -join '%0A'
+              Write-Output "::error title=Frozen backend health check::$log"
+              throw 'Frozen backend health check failed'
+            }
           } finally {
             if (-not $server.HasExited) { taskkill /PID $server.Id /T /F | Out-Null }
           }
       - name: Verify frozen audio analysis
-        run: .venv/Scripts/python.exe scripts/smoke-release-backend.py dist/mixx-dj-mcp-backend.exe
+        run: |
+          $output = .venv/Scripts/python.exe scripts/smoke-release-backend.py dist/mixx-dj-mcp-backend.exe 2>&1
+          if ($LASTEXITCODE) {
+            $message = ($output | Select-Object -Last 8) -join '%0A'
+            Write-Output "::error title=Frozen audio analysis::$message"
+            exit 1
+          }
       - name: Build NSIS setup
         run: |
           if ($env:RELEASE_VERSION -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release version' }
@@ -105,4 +115,9 @@ jobs:
       - name: Upload MCPB to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$RELEASE_VERSION" "dist/mixx-dj-mcp-v$RELEASE_VERSION.mcpb" --repo "$GITHUB_REPOSITORY"
+        run: |
+          asset="mixx-dj-mcp-v$RELEASE_VERSION.mcpb"
+          existing=$(gh release view "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if ! grep -Fxq "$asset" <<< "$existing"; then
+            gh release upload "$RELEASE_VERSION" "dist/$asset" --repo "$GITHUB_REPOSITORY"
+          fi
