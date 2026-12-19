@@ -1,18 +1,35 @@
 """AI Autonomous Mix Agent - plan, perform, and review DJ sets via ctx.sample()."""
 
+import asyncio
+import json
+from itertools import pairwise
 from typing import Any, Literal
 
 from fastmcp import Context, FastMCP
 from rich.console import Console
 
+from ..audio_analysis import cached_analysis
 from ..bridge.osc_bridge import get_bridge
 from ..db import get_db, log_transition
+from ..dj_session import arrange_tracks, prepare_set, queue_tracks, session
+from ..phrase_mix import cached_blend, perform_blend, plan_blend
 
 console = Console(file=__import__("sys").stderr)
 
 
 async def mixx_ai_set(
-    operation: Literal["plan", "suggest_next", "perform_transition", "review_set"],
+    operation: Literal[
+        "plan",
+        "suggest_next",
+        "perform_transition",
+        "review_set",
+        "queue_analysis",
+        "arrange_session",
+        "prepare_session",
+        "start_session",
+        "session_status",
+        "stop_session",
+    ],
     ctx: Context = None,
     style: str = "tech house",
     duration_minutes: int = 60,
@@ -21,6 +38,11 @@ async def mixx_ai_set(
     energy_curve: str = "build_peak_cool",
     deck_a: int = 1,
     deck_b: int = 2,
+    path_a: str = "",
+    path_b: str = "",
+    duration_beats: int = 16,
+    phrase_aligned: bool = False,
+    track_paths: list[str] | None = None,
 ) -> dict[str, Any]:
     """
     AI Autonomous Mix Agent using MCP sampling.
@@ -31,10 +53,16 @@ async def mixx_ai_set(
     PORTMANTEAU PATTERN: Consolidates AI set planning and performance.
 
     SUPPORTED OPERATIONS:
-    - plan: Generate a structured DJ set plan (BPM curve, energy arc, genre flow)
+    - plan: Generate a set plan and optionally check consecutive cached tracks in track_paths
     - suggest_next: Given current deck state, suggest the next track and transition
-    - perform_transition: Execute an AI-chosen transition between two decks
+    - perform_transition: Execute a transition; phrase_aligned=true requires cached analysis and live OSC feedback
     - review_set: Analyze a completed or hypothetical set for improvement ideas
+    - queue_analysis: Queue local track_paths for offline analysis
+    - arrange_session: Order a local crate by compatible phrase handoffs, tempo and energy
+    - prepare_session: Rehearse an ordered set from cached track_paths without changing decks
+    - start_session: Load and play an ordered set asynchronously, using compatible phrase handoffs
+    - session_status: Read the running session state and handoffs
+    - stop_session: Cancel automation and return deck control to the operator
 
     Examples:
         mixx_ai_set("plan", style="drum and bass", duration_minutes=30)
@@ -42,6 +70,28 @@ async def mixx_ai_set(
         mixx_ai_set("perform_transition", deck_a=1, deck_b=2)
     """
     try:
+        if operation == "queue_analysis":
+            return {
+                "success": True,
+                "message": "Track analysis queue",
+                "data": {"tracks": await queue_tracks(track_paths or [])},
+            }
+        if operation == "arrange_session":
+            data = await asyncio.to_thread(arrange_tracks, track_paths or [], duration_beats, start_bpm, end_bpm)
+            return {"success": True, "message": "Compatible track order", "data": data}
+        if operation == "prepare_session":
+            data = await asyncio.to_thread(prepare_set, track_paths or [], duration_beats)
+            return {"success": True, "message": "Set rehearsal", "data": data}
+        if operation in {"session_status", "stop_session", "start_session"}:
+            if operation == "start_session":
+                data = await session.start(get_bridge(), track_paths or [], duration_beats)
+            elif operation == "stop_session":
+                data = await session.stop()
+            else:
+                data = session.snapshot()
+            return {"success": True, "message": f"DJ session {data['status']}", "data": data}
+        if operation == "perform_transition" and session.task and not session.task.done():
+            raise ValueError("Stop the running DJ session before issuing a separate transition")
         bridge = get_bridge()
 
         if operation == "plan":
@@ -64,10 +114,20 @@ async def mixx_ai_set(
                     result = ""
             if not result:
                 result = _rule_plan(style, duration_minutes, start_bpm, end_bpm, energy_curve)
+            if track_paths and len(track_paths) > 50:
+                raise ValueError("Supply at most 50 tracks per set plan")
+            analyzed_tracks, phrase_transitions = await asyncio.to_thread(
+                _plan_tracks, track_paths or [], duration_beats
+            )
             return {
                 "success": True,
                 "message": f"Set plan for {style}, {duration_minutes}min",
-                "data": {"plan": result, "style": style},
+                "data": {
+                    "plan": result,
+                    "style": style,
+                    "analyzed_tracks": analyzed_tracks,
+                    "phrase_transitions": phrase_transitions,
+                },
             }
 
         elif operation == "suggest_next":
@@ -93,8 +153,18 @@ async def mixx_ai_set(
                 "Respond with: {'transition': 'name', 'reason': 'explanation', "
                 "'bpm_match': true/false, 'key_compatible': true/false}"
             )
+            phrase = await cached_blend(bridge, deck_a, deck_b, path_a, path_b, duration_beats)
             suggestion = ""
-            if ctx and hasattr(ctx, "sample"):
+            if phrase:
+                suggestion = json.dumps(
+                    {
+                        "transition": "long_blend" if phrase["key_compatible"] else "filter_sweep",
+                        "reason": "Cached tempo, energy, and segment boundaries",
+                        "bpm_match": True,
+                        "key_compatible": phrase["key_compatible"],
+                    }
+                )
+            if not suggestion and ctx and hasattr(ctx, "sample"):
                 try:
                     suggestion = await ctx.sample(prompt)
                 except Exception:
@@ -111,10 +181,14 @@ async def mixx_ai_set(
             return {
                 "success": True,
                 "message": f"Suggested transition for {info_a['artist']} -> {info_b['artist']}",
-                "data": {"deck_a": info_a, "deck_b": info_b, "suggestion": suggestion},
+                "data": {"deck_a": info_a, "deck_b": info_b, "suggestion": suggestion, "phrase": phrase},
             }
 
         elif operation == "perform_transition":
+            if phrase_aligned:
+                phrase = await perform_blend(bridge, deck_a, deck_b, duration_beats)
+                return {"success": True, "message": "Completed phrase-aligned blend", "data": {"phrase": phrase}}
+
             from ..tools.transitions import TRANSITION_EFFECTS
 
             prompt = (
@@ -195,6 +269,33 @@ async def mixx_ai_set(
     return {"success": False, "message": f"Unknown operation: {operation}", "data": {}}
 
 
+def _plan_tracks(paths: list[str], beats: int) -> tuple[list[dict], list[dict]]:
+    tracks = [cached_analysis(path) for path in paths]
+    summaries = [
+        {"file": path, "status": "missing"}
+        if track is None
+        else {
+            "file": path,
+            "status": "complete",
+            "bpm": track["bpm"],
+            "camelot": track["camelot"],
+            "rms_dbfs": track["rms_dbfs"],
+        }
+        for path, track in zip(paths, tracks, strict=True)
+    ]
+    transitions = [
+        {
+            "from": paths[index],
+            "to": paths[index + 1],
+            "phrase": plan_blend(outgoing, incoming, outgoing["duration_seconds"] / 2, beats)
+            if outgoing and incoming
+            else None,
+        }
+        for index, (outgoing, incoming) in enumerate(pairwise(tracks))
+    ]
+    return summaries, transitions
+
+
 def _rule_plan(style: str, duration: int, start_bpm: float, end_bpm: float, energy_curve: str) -> str:
     bpm_step = (end_bpm - start_bpm) / 4
     return json.dumps(
@@ -219,9 +320,6 @@ def _rule_plan(style: str, duration: int, start_bpm: float, end_bpm: float, ener
         },
         indent=2,
     )
-
-
-import json
 
 
 def register_ai_tools(mcp: FastMCP):

@@ -4,6 +4,7 @@ from fastmcp import FastMCP
 from rich.console import Console
 
 from ..bridge.osc_bridge import get_bridge
+from ..phrase_mix import cached_blend
 
 console = Console(file=__import__("sys").stderr)
 
@@ -70,6 +71,8 @@ async def mixx_transition(
     effect: str = "",
     duration_beats: int = 8,
     enable: bool | None = None,
+    path_a: str = "",
+    path_b: str = "",
 ) -> dict[str, Any]:
     """
     AI-powered transitions between decks.
@@ -77,7 +80,7 @@ async def mixx_transition(
     PORTMANTEAU PATTERN: Consolidates creative transition effects.
 
     SUPPORTED OPERATIONS:
-    - suggest: Ask LLM to suggest best transition for the two loaded tracks
+    - suggest: Use cached audio features for a phrase blend, or fall back to a general effect suggestion
     - apply: Apply a specific transition effect between decks
     - auto_crossfader: Enable/disable AI-assisted crossfader (auto-picks transitions)
 
@@ -109,7 +112,11 @@ async def mixx_transition(
                 "key": bridge.get_state("key", deck_b, "Unknown"),
             }
 
-            choice = await _llm_pick_transition(info_a, info_b, style)
+            phrase = await cached_blend(bridge, deck_a, deck_b, path_a, path_b, duration_beats)
+            if phrase:
+                choice = "long_blend" if phrase["key_compatible"] else "filter_sweep"
+            else:
+                choice = await _llm_pick_transition(info_a, info_b, style)
             reason = TRANSITION_EFFECTS.get(choice, "")
             return {
                 "success": True,
@@ -118,6 +125,7 @@ async def mixx_transition(
                     "deck_a": info_a,
                     "deck_b": info_b,
                     "suggested_effect": choice,
+                    "phrase": phrase,
                     "reason": reason,
                     "effects": {k: v for k, v in TRANSITION_EFFECTS.items()},
                 },

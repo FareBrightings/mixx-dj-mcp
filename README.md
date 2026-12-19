@@ -110,6 +110,10 @@ Mixx-DJ-MCP supports the **mixxxxx** video fork -- a modified Mixxx build that a
 
 [mixxxxx on GitHub](https://github.com/sandraschi/mixxxxx) &nbsp;·&nbsp; [`docs/MIXXX_VIDEO.md`](docs/MIXXX_VIDEO.md)
 
+## Audio analysis and phrase mixing
+
+See [Essentia setup and live OSC requirements](docs/ESSENTIA.md) for optional Essentia installation, Windows/WSL2 setup, cached analysis, and phrase-aligned transitions.
+
 ## Ports
 
 | Port | What |

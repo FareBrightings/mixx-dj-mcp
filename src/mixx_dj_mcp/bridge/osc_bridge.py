@@ -35,12 +35,17 @@ class OscBridge:
         self._running = False
         self._lock = threading.Lock()
         self._mixxx_responded = False
+        self._feedback_at: dict[tuple[int, str], float] = {}
         self._deck_state: dict[int, dict[str, Any]] = {}
         self._global_state: dict[str, Any] = {"crossfader": 0.0}
         for d in range(1, 5):
             self._deck_state[d] = {}
             for co in DECK_OBSERVED_COS:
                 self._deck_state[d][co] = 0.0
+
+    @property
+    def running(self) -> bool:
+        return self._running
 
     def is_connected(self) -> bool:
         if not self._running:
@@ -74,7 +79,11 @@ class OscBridge:
     def has_received_co(self, co: str, deck: int = 1) -> bool:
         """True if Mixxx sent this CO on the OSC feedback port (not pre-seeded defaults)."""
         with self._lock:
-            return co in self._deck_state.get(deck, {})
+            return (deck, co) in self._feedback_at
+
+    def feedback_age(self, co: str, deck: int) -> float:
+        with self._lock:
+            return time.monotonic() - self._feedback_at.get((deck, co), float("-inf"))
 
     def _update_state(self, address: str, value: Any) -> None:
         parts = address.strip("/").split("/")
@@ -86,10 +95,8 @@ class OscBridge:
                     deck = None
                 if deck and deck in self._deck_state:
                     co = parts[2] if len(parts) > 2 else "unknown"
-                    if co in self._deck_state[deck]:
-                        self._deck_state[deck][co] = float(value) if isinstance(value, int | float) else value
-                    else:
-                        self._deck_state[deck][co] = float(value) if isinstance(value, int | float) else value
+                    self._deck_state[deck][co] = float(value) if isinstance(value, int | float) else value
+                    self._feedback_at[deck, co] = time.monotonic()
             elif len(parts) >= 1 and parts[0] == "crossfader":
                 self._global_state["crossfader"] = float(value) if isinstance(value, int | float) else value
             elif len(parts) >= 2 and parts[0] == "microphone" and parts[1] == "gain":
@@ -127,7 +134,13 @@ class OscBridge:
     def _run_server(self) -> None:
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
-        self._loop.run_until_complete(self._start_async_server())
+        self._server_task = self._loop.create_task(self._start_async_server())
+        try:
+            self._loop.run_until_complete(self._server_task)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._loop.close()
 
     async def _start_async_server(self) -> None:
         dispatcher = Dispatcher()
@@ -171,8 +184,8 @@ class OscBridge:
 
     def stop(self) -> None:
         self._running = False
-        if self._loop and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._loop.stop)
+        if self._loop and self._server_task and self._loop.is_running():
+            self._loop.call_soon_threadsafe(self._server_task.cancel)
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3)
         global _bridge_instance

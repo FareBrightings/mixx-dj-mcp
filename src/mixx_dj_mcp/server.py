@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import re
@@ -15,7 +16,7 @@ from rich.console import Console
 
 from .bridge.osc_bridge import OscBridge
 from .config import MixxConfig
-from .http_app import create_app, mount_mcp
+from .http_app import create_app
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +130,7 @@ _registered_tool_count = (
 )
 _tool_dispatch = build_tool_dispatch(mcp)
 
-fastapi_app = create_app(config)
+fastapi_app = create_app(config, mcp, get_osc_bridge())
 
 fastapi_app.add_middleware(
     CORSMiddleware,
@@ -148,8 +149,6 @@ fastapi_app.add_middleware(
     allow_headers=["*"],
 )
 
-mount_mcp(fastapi_app, mcp, config)
-
 
 @fastapi_app.get("/api/health")
 async def health_check():
@@ -157,7 +156,7 @@ async def health_check():
 
     proc = get_process_info()
     bridge = get_osc_bridge()
-    osc_live = bridge.probe_mixxx(timeout_s=0.5) if getattr(bridge, "_running", False) else False
+    osc_live = await asyncio.to_thread(bridge.probe_mixxx, 0.5) if bridge.running else False
     return {
         "status": "ok",
         "server": config.mcp_name,
