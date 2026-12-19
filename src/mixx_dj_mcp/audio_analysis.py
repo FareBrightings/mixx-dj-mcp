@@ -96,7 +96,11 @@ async def _run(*command: str) -> str:
         NUMBA_NUM_THREADS="1",
         BLIS_NUM_THREADS="1",
     )
-    startup = {"creationflags": subprocess.BELOW_NORMAL_PRIORITY_CLASS} if sys.platform == "win32" else {}
+    startup = (
+        {"creationflags": subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW}
+        if sys.platform == "win32"
+        else {}
+    )
     process = await asyncio.create_subprocess_exec(
         *command, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **startup
     )
@@ -133,6 +137,8 @@ async def _extract(source: Path, backend: str) -> dict:
             backend,
             audio,
         )
+    elif getattr(sys, "frozen", False):
+        command = (sys.executable, "--analysis-worker", backend, str(source))
     else:
         command = (sys.executable, "-m", "mixx_dj_mcp.audio_analysis_worker", backend, str(source))
     return json.loads(await _run(*command))

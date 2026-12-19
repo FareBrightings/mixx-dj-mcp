@@ -2,6 +2,13 @@
 import os
 import sys
 
+if sys.argv[1:2] == ["--analysis-worker"]:
+    from mixx_dj_mcp.audio_analysis_worker import main as analyze
+
+    del sys.argv[1]
+    analyze()
+    raise SystemExit
+
 sys.path.insert(0, "src")
 
 port = os.environ.get("MIXX_MCP_PORT") or os.environ.get("MCP_PORT") or os.environ.get("PORT")
